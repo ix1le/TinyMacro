@@ -1,0 +1,36 @@
+[package]
+name = "tinymacro"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Editable macro recorder for games (Windows)"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+async-channel = "2"
+rfd = "0.14"
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

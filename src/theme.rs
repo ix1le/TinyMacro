@@ -1,0 +1,22 @@
+pub const WIDTH: f32 = 320.;
+
+pub const BG: u32 = 0x161616;
+pub const BORDER: u32 = 0x2E2E2E;
+pub const TEXT: u32 = 0xEDEDED;
+pub const ACCENT: u32 = 0x606943;
+pub const ACCENT_HI: u32 = 0x6D7850;
+pub const ACCENT_TEXT: u32 = 0xA5AF75;
+pub const ON_ACCENT: u32 = 0xF1F1E6;
+pub const DIM: u32 = 0x9A9A9A;
+pub const DIM2: u32 = 0x8A8A8A;
+pub const BTN_HI: u32 = 0x242424;
+pub const BTN_BORDER: u32 = 0x3A3A3A;
+pub const KEY_BG: u32 = 0x262626;
+pub const LINE: u32 = 0x3A3A3A;
+pub const HOVER: u32 = 0x262626;
+pub const PANEL: u32 = 0x1C1C1C;
+pub const PANEL_BORDER: u32 = 0x2A2A2A;
+pub const FIELD: u32 = 0x1E1E1E;
+pub const KEY_HI: u32 = 0x333333;
+pub const RED: u32 = 0xFF5A36;
+pub const AMBER: u32 = 0xE0A526;

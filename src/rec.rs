@@ -1,0 +1,288 @@
+use std::collections::HashSet;
+
+use crate::config::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
+use crate::model::*;
+
+#[derive(Clone, Copy, Debug)]
+pub enum RecKind {
+    Key { scan: u16, ext: bool, down: bool },
+    Btn { btn: MouseBtn, down: bool },
+    Wheel(i32),
+    Move(i32, i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecEv {
+    pub t: f64,
+    pub kind: RecKind,
+}
+
+const MOVE_GROUP_GAP: f64 = 0.25;
+const RDP_EPS: f64 = 1.5;
+
+fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn target_of(k: &RecKind) -> Option<(Target, bool)> {
+    match *k {
+        RecKind::Key { scan, ext, down } => Some((Target::Key { scan, ext }, down)),
+        RecKind::Btn { btn, down } => Some((Target::Mouse(btn), down)),
+        _ => None,
+    }
+}
+
+pub fn drop_held_modifiers(events: &mut Vec<RecEv>, mods: u16) {
+    const MODIFIERS: [(u16, u16, bool); 6] = [
+        (MOD_CTRL, 0x1D, false),
+        (MOD_CTRL, 0x1D, true),
+        (MOD_SHIFT, 0x2A, false),
+        (MOD_SHIFT, 0x36, false),
+        (MOD_ALT, 0x38, false),
+        (MOD_ALT, 0x38, true),
+    ];
+    for (bit, scan, ext) in MODIFIERS {
+        if mods & bit == 0 {
+            continue;
+        }
+        while let Some(i) = events.iter().rposition(|e| matches!(e.kind, RecKind::Key { scan: s, ext: x, .. } if s == scan && x == ext)) {
+            if !matches!(events[i].kind, RecKind::Key { down: true, .. }) {
+                break;
+            }
+            events.remove(i);
+        }
+    }
+}
+
+pub fn build_segments(
+    events: &[RecEv],
+    markers: &[f64],
+    end_t: f64,
+    mode: PathMode,
+) -> Vec<Segment> {
+    let mut groups: Vec<Vec<RecEv>> = Vec::new();
+    let mut cur: Vec<RecEv> = Vec::new();
+    let mut held: HashSet<Target> = HashSet::new();
+    let mut pending = false;
+    let mut mi = 0;
+
+    for e in events {
+        while mi < markers.len() && markers[mi] <= e.t {
+            pending = true;
+            mi += 1;
+        }
+        let was_empty = held.is_empty();
+        if let Some((tg, down)) = target_of(&e.kind) {
+            if down {
+                if !held.insert(tg) {
+                    continue;
+                }
+            } else if !held.remove(&tg) {
+                continue;
+            }
+        }
+        if was_empty && pending {
+            if !cur.is_empty() {
+                groups.push(std::mem::take(&mut cur));
+            }
+            pending = false;
+        }
+        cur.push(*e);
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+
+    let mut segs: Vec<Segment> = Vec::new();
+    let mut prev_end_global = 0.0f64;
+    for (gi, g) in groups.iter().enumerate() {
+        let t0 = g[0].t;
+        let mut actions: Vec<Action> = Vec::new();
+        let mut downs: Vec<(Target, f64)> = Vec::new();
+        let mut moves: Vec<(f64, i32, i32)> = Vec::new();
+
+        for e in g {
+            match e.kind {
+                RecKind::Key { .. } | RecKind::Btn { .. } => {
+                    if let Some((tg, down)) = target_of(&e.kind) {
+                        if down {
+                            downs.push((tg, e.t));
+                        } else if let Some(pos) = downs.iter().position(|(t, _)| *t == tg) {
+                            let (_, dt) = downs.remove(pos);
+                            actions.push(Action::Hold { at: r3(dt - t0), dur: r3(e.t - dt), target: tg });
+                        }
+                    }
+                }
+                RecKind::Wheel(d) => actions.push(Action::Wheel { at: r3(e.t - t0), delta: d }),
+                RecKind::Move(x, y) => moves.push((e.t, x, y)),
+            }
+        }
+        for (tg, dt) in downs {
+            actions.push(Action::Hold { at: r3(dt - t0), dur: r3((end_t - dt).max(0.0)), target: tg });
+        }
+        actions.extend(paths_from_moves(&moves, t0, mode));
+
+        let mut seg = Segment { name: format!("Segment {}", gi + 1), pause_before: 0.0, actions };
+        seg.sort();
+        seg.pause_before = r3(if gi == 0 { t0 } else { (t0 - prev_end_global).max(0.0) });
+        prev_end_global = t0 + seg.duration();
+        segs.push(seg);
+    }
+    segs
+}
+
+fn paths_from_moves(moves: &[(f64, i32, i32)], t0: f64, mode: PathMode) -> Vec<Action> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < moves.len() {
+        let mut j = i + 1;
+        while j < moves.len() && moves[j].0 - moves[j - 1].0 <= MOVE_GROUP_GAP {
+            j += 1;
+        }
+        let grp = &moves[i..j];
+        i = j;
+        let t_first = grp[0].0;
+
+        let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+        match mode {
+            PathMode::Rel => {
+                pts.push((t_first, 0.0, 0.0));
+                let (mut cx, mut cy) = (0i64, 0i64);
+                for &(t, dx, dy) in grp {
+                    cx += dx as i64;
+                    cy += dy as i64;
+                    pts.push((t, cx as f64, cy as f64));
+                }
+            }
+            PathMode::Abs => {
+                for &(t, x, y) in grp {
+                    pts.push((t, x as f64, y as f64));
+                }
+            }
+        }
+        let kept = rdp(&pts, RDP_EPS);
+
+        let mut points: Vec<PathPoint> = Vec::new();
+        match mode {
+            PathMode::Rel => {
+                for w in kept.windows(2) {
+                    let (ta, xa, ya) = w[0];
+                    let (tb, xb, yb) = w[1];
+                    let dx = (xb - xa) as i32;
+                    let dy = (yb - ya) as i32;
+                    let dur = r3(tb - ta);
+                    if dx == 0 && dy == 0 && dur == 0.0 {
+                        continue;
+                    }
+                    points.push(PathPoint { dur, x: dx, y: dy });
+                }
+                if points.iter().all(|p| p.x == 0 && p.y == 0) {
+                    continue;
+                }
+            }
+            PathMode::Abs => {
+                for (k, &(t, x, y)) in kept.iter().enumerate() {
+                    let dur = if k == 0 { 0.0 } else { r3(t - kept[k - 1].0) };
+                    points.push(PathPoint { dur, x: x as i32, y: y as i32 });
+                }
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        out.push(Action::Path { at: r3(t_first - t0), mode, points });
+    }
+    out
+}
+
+fn rdp(pts: &[(f64, f64, f64)], eps: f64) -> Vec<(f64, f64, f64)> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (_, x0, y0) = pts[a];
+        let (_, x1, y1) = pts[b];
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        let mut dmax = 0.0;
+        let mut idx = a;
+        for (k, &(_, x, y)) in pts.iter().enumerate().take(b).skip(a + 1) {
+            let d = if len < 1e-9 {
+                ((x - x0).powi(2) + (y - y0).powi(2)).sqrt()
+            } else {
+                (dy * (x - x0) - dx * (y - y0)).abs() / len
+            };
+            if d > dmax {
+                dmax = d;
+                idx = k;
+            }
+        }
+        if dmax > eps {
+            keep[idx] = true;
+            stack.push((a, idx));
+            stack.push((idx, b));
+        }
+    }
+    pts.iter().zip(keep.iter()).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(t: f64, scan: u16, down: bool) -> RecEv {
+        RecEv { t, kind: RecKind::Key { scan, ext: false, down } }
+    }
+
+    #[test]
+    fn cut_waits_for_release() {
+        let evs = vec![key(1.0, 0x11, true), key(2.0, 0x11, false), key(3.0, 0x1E, true), key(3.5, 0x1E, false)];
+        let segs = build_segments(&evs, &[1.5], 4.0, PathMode::Rel);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].actions.len(), 1);
+        assert_eq!(segs[1].actions.len(), 1);
+        assert!((segs[0].pause_before - 1.0).abs() < 1e-9);
+        assert!((segs[1].pause_before - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn combo_modifier_is_not_recorded() {
+        let mut evs = vec![key(0.0, 0x1D, true), key(0.2, 0x1D, false), key(1.0, 0x11, true), key(1.5, 0x11, false), key(2.0, 0x1D, true), key(2.1, 0x1D, true)];
+        drop_held_modifiers(&mut evs, MOD_CTRL);
+        assert_eq!(evs.len(), 4);
+    }
+
+    #[test]
+    fn autorepeat_is_ignored() {
+        let evs = vec![key(0.0, 0x11, true), key(0.1, 0x11, true), key(0.2, 0x11, true), key(0.5, 0x11, false)];
+        let segs = build_segments(&evs, &[], 1.0, PathMode::Rel);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].actions.len(), 1);
+    }
+
+    #[test]
+    fn rel_path_keeps_total_delta() {
+        let mut evs = Vec::new();
+        for i in 0..50 {
+            evs.push(RecEv { t: i as f64 * 0.01, kind: RecKind::Move(2, 1) });
+        }
+        let segs = build_segments(&evs, &[], 1.0, PathMode::Rel);
+        assert_eq!(segs.len(), 1);
+        if let Action::Path { points, .. } = &segs[0].actions[0] {
+            let sx: i32 = points.iter().map(|p| p.x).sum();
+            let sy: i32 = points.iter().map(|p| p.y).sum();
+            assert_eq!((sx, sy), (100, 50));
+        } else {
+            panic!("expected a mouse path");
+        }
+    }
+}

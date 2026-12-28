@@ -1,0 +1,125 @@
+# TinyMacro.
+# at <seconds from segment start> hold <key> <how long to hold>
+# at <seconds> mouse_path rel|abs ... end   |   at <seconds> wheel <steps>
+# Time inside a segment is local: re-recording a segment does not shift the others.
+
+repeat 0
+interval 30
+interval_from_start no
+
+[segment "Segment 1"]  pause_before 0.484
+at    0.00 hold a 0.436
+at   0.788 hold s 0.842
+at   2.858 hold s 0.102
+at   3.244 hold a 0.652
+at   4.156 hold w 2.717
+at   4.756 hold a 2.488
+at   7.938 hold e 0.091
+
+[segment "Segment 2"]  pause_before 6.87
+at    0.00 hold x 0.138
+at   1.134 hold d 0.664
+at   1.138 hold w 0.614
+at   2.962 hold e 0.124
+
+[segment "Segment 3"]  pause_before 7.377
+at    0.00 hold s 0.226
+at   0.811 hold a 0.803
+at   2.013 hold w 0.866
+at   3.779 hold d 0.488
+at   5.137 hold w 2.672
+at   5.705 hold d 2.112
+at   8.603 hold e 0.11
+
+[segment "Segment 4"]  pause_before 7.116
+at    0.00 hold w 0.707
+at   0.001 hold a 0.71
+at   1.491 hold x 0.12
+at    2.67 hold e 0.126
+
+[segment "Segment 5"]  pause_before 7.431
+at    0.00 hold s 0.25
+at   0.886 hold a 0.866
+at   2.144 hold w 0.837
+at   3.485 hold d 0.382
+at   4.323 hold w 2.806
+at   4.933 hold d 0.886
+at   6.549 hold a 0.568
+at   8.415 hold e 0.11
+
+[segment "Segment 6"]  pause_before 5.677
+at    0.00 hold d 0.968
+at   0.004 hold w 0.936
+at   1.134 hold x 0.14
+at    1.92 hold e 0.106
+
+[segment "Segment 7"]  pause_before 6.375
+at    0.00 hold s 0.244
+at    0.82 hold d 0.954
+at    2.44 hold s 1.174
+at   4.182 hold d 0.728
+at    5.47 hold x 0.106
+at   5.978 hold w 1.216
+at   6.698 hold d 0.585
+at   7.784 hold w 0.305
+at   7.784 hold d 0.322
+at   9.494 hold e 0.099
+at  11.627 mouse_path rel
+     0.456 +3 -20
+     0.044 -2 -12
+     0.197 +0 -64
+     0.041 +2 -17
+     0.062 +7 -25
+     0.042 +10 -17
+     0.124 +27 -33
+     0.044 +9 -3
+     0.064 +15 +2
+     0.023 +2 +1
+      0.11 -2 +2
+     0.117 -10 +4
+end
+at  13.367 hold g 9.205
+at   13.45 mouse_path rel
+      0.20 +40 +7
+     0.193 +64 +0
+     0.086 +29 -4
+     0.225 +58 -1
+     0.142 +29 +0
+      0.14 +4 +4
+     0.116 -2 +18
+     0.084 -4 +12
+     0.109 +0 +12
+     0.045 -2 +1
+     0.534 -159 +0
+     0.193 -29 -4
+     0.145 -26 +0
+     0.032 -6 +3
+     0.168 +4 +6
+     0.322 -2 +31
+     0.147 +13 +4
+     0.742 +195 -1
+     0.175 +19 +2
+     0.161 -2 +4
+     0.395 -3 +39
+     0.328 -83 +3
+     0.192 -61 +0
+     0.086 -26 -3
+     0.219 -35 +0
+     0.228 -9 +2
+end
+at  19.134 mouse_path rel
+     0.305 -2 +35
+     0.538 +91 +5
+     0.398 +104 -1
+     0.237 +36 +2
+     0.113 -3 +1
+      0.35 -5 +47
+     0.293 -20 -4
+     0.084 -32 -1
+     0.375 -133 +1
+     0.686 -43 -2
+end
+at  22.773 mouse_path rel
+     0.054 +5 +2
+end
+at  24.198 hold tab 0.096
