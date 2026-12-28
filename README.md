@@ -67,6 +67,7 @@ at 0.6 hold mouse_right 0.1
 | Action | Meaning |
 |--------|---------|
 | `hold <key> <seconds>` | Press, wait, release |
+| `down <mouse button>` / `up <mouse button>` | Press or release at this point in the recorded sequence |
 | `wheel <amount>` | Scroll; `120` is one notch up, `-120` one notch down |
 | `mouse_path rel` … `end` | Each line is `seconds x y`: an offset from the previous position |
 | `mouse_path abs` … `end` | Each line is `seconds x y`: a point on the screen |

@@ -23,7 +23,6 @@ mod ui;
 use gpui::{App, AppContext, TaskExt, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size};
 
 fn main() {
-    player::begin_timer_period();
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         input::bind_keys(cx);
         cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);

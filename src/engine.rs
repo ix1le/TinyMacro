@@ -302,7 +302,7 @@ impl Core {
             RawEv::Btn { t, btn, down, x, y } => {
                 let mode = self.rec.as_ref().map(|r| r.mode);
                 if let Some(mode) = mode {
-                    if down && mode == PathMode::Abs {
+                    if mode == PathMode::Abs {
                         self.push_rec(t, RecKind::Move(x, y));
                     }
                     self.push_rec(t, RecKind::Btn { btn, down });
@@ -468,9 +468,10 @@ fn play_loop(
     shared: &Shared,
     wake: &Wake,
 ) {
+    let mut timer = player::PlaybackTimer::new();
     for sec in (1..=countdown).rev() {
         update(shared, wake, |s| s.text = format!("Starting in {} s — switch to the game", sec));
-        if !player::sleep_interruptible(1.0, stop) {
+        if !timer.wait_until(Instant::now(), 1.0, stop) {
             return;
         }
     }
@@ -493,7 +494,7 @@ fn play_loop(
             s.next_run = None;
         });
         let t0 = Instant::now();
-        if !player::play(&tl, stop) {
+        if !player::play(&tl, stop, &mut timer) {
             return;
         }
         let run_secs = t0.elapsed().as_secs_f64();
@@ -515,7 +516,7 @@ fn play_loop(
                 s.next_run = Some(until);
                 s.text = format!("Pass #{} finished, waiting for the next one", cycle);
             });
-            if !player::sleep_interruptible(wait, stop) {
+            if !timer.wait_until(Instant::now(), wait, stop) {
                 return;
             }
         }

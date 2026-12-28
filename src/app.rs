@@ -10,7 +10,7 @@ pub use crate::engine::Phase;
 use crate::engine::{Cmd, Msg, RecTarget, Shared};
 use crate::model::*;
 pub use crate::model::PathMode as Mouse;
-use crate::{engine, store, timeline};
+use crate::{engine, store};
 
 pub struct Doc {
     mac: Macro,
@@ -36,7 +36,7 @@ impl Doc {
     }
 
     fn sync(&mut self, shared: &Shared) {
-        self.total_secs = timeline::flatten(&self.mac, 0, usize::MAX).1;
+        self.total_secs = self.mac.duration();
         *shared.mac.lock().unwrap() = self.mac.clone();
         if self.dirty && !self.mac.segments.is_empty() {
             store::backup_last(&self.mac);

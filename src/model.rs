@@ -40,6 +40,7 @@ pub struct PathPoint {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Hold { at: f64, dur: f64, target: Target },
+    Button { at: f64, btn: MouseBtn, down: bool },
     Path { at: f64, mode: PathMode, points: Vec<PathPoint> },
     Wheel { at: f64, delta: i32 },
 }
@@ -47,7 +48,7 @@ pub enum Action {
 impl Action {
     pub fn at(&self) -> f64 {
         match self {
-            Action::Hold { at, .. } | Action::Path { at, .. } | Action::Wheel { at, .. } => *at,
+            Action::Hold { at, .. } | Action::Button { at, .. } | Action::Path { at, .. } | Action::Wheel { at, .. } => *at,
         }
     }
 
@@ -55,7 +56,7 @@ impl Action {
         match self {
             Action::Hold { at, dur, .. } => *at + dur.max(MIN_HOLD),
             Action::Path { at, points, .. } => *at + points.iter().map(|p| p.dur.max(0.0)).sum::<f64>(),
-            Action::Wheel { at, .. } => *at,
+            Action::Button { at, .. } | Action::Wheel { at, .. } => *at,
         }
     }
 }
@@ -94,5 +95,14 @@ pub struct Macro {
 impl Macro {
     pub fn new() -> Self {
         Macro { repeat: 1, interval_min: 30.0, interval_from_start: false, segments: Vec::new() }
+    }
+
+    pub fn duration(&self) -> f64 {
+        let Some((first, rest)) = self.segments.split_first() else {
+            return 0.0;
+        };
+        rest.iter().fold(first.duration(), |elapsed, segment| {
+            elapsed + segment.pause_before.max(0.0) + segment.duration()
+        })
     }
 }

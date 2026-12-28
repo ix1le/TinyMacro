@@ -6,6 +6,7 @@ use crate::model::*;
 pub enum Ev {
     Down(Target),
     Up(Target),
+    Button { btn: MouseBtn, down: bool },
     Wheel(i32),
     MoveRel(i32, i32),
     MoveAbs(i32, i32),
@@ -50,6 +51,9 @@ pub fn flatten(m: &Macro, from: usize, to: usize) -> (Vec<Timed>, f64) {
         }
         prev_end = start + s.duration();
     }
+    for event in &mut out {
+        event.t = (event.t * 1e9).round() / 1e9;
+    }
     out.sort_by(|a, b| {
         a.t.partial_cmp(&b.t)
             .unwrap_or(Ordering::Equal)
@@ -64,6 +68,9 @@ fn push_action(out: &mut Vec<Timed>, a: &Action, base: f64) {
             let t0 = base + at.max(0.0);
             out.push(Timed { t: t0, ev: Ev::Down(*target) });
             out.push(Timed { t: t0 + dur.max(MIN_HOLD), ev: Ev::Up(*target) });
+        }
+        Action::Button { at, btn, down } => {
+            out.push(Timed { t: base + at.max(0.0), ev: Ev::Button { btn: *btn, down: *down } });
         }
         Action::Wheel { at, delta } => {
             out.push(Timed { t: base + at.max(0.0), ev: Ev::Wheel(*delta) });

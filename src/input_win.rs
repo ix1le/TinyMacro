@@ -294,11 +294,11 @@ impl Injector {
                 send_key(scan, ext, false);
                 self.keys.remove(&(scan, ext));
             }
-            Ev::Down(Target::Mouse(b)) => {
+            Ev::Down(Target::Mouse(b)) | Ev::Button { btn: b, down: true } => {
                 send_button(b, true);
                 self.btns.insert(b);
             }
-            Ev::Up(Target::Mouse(b)) => {
+            Ev::Up(Target::Mouse(b)) | Ev::Button { btn: b, down: false } => {
                 send_button(b, false);
                 self.btns.remove(&b);
             }

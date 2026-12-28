@@ -21,6 +21,7 @@ pub fn write(m: &Macro) -> String {
     let mut o = String::new();
     o.push_str("# TinyMacro.\n");
     o.push_str("# at <seconds from segment start> hold <key> <how long to hold>\n");
+    o.push_str("# at <seconds> down|up <mouse button>\n");
     o.push_str("# at <seconds> mouse_path rel|abs ... end   |   at <seconds> wheel <steps>\n");
     o.push_str("# Time inside a segment is local: re-recording a segment does not shift the others.\n\n");
     o.push_str(&format!("repeat {}\n", m.repeat));
@@ -42,6 +43,12 @@ pub fn write(m: &Macro) -> String {
                     fmt_num(*at),
                     keys::target_name(target),
                     fmt_num(*dur)
+                )),
+                Action::Button { at, btn, down } => o.push_str(&format!(
+                    "at {:>7} {} {}\n",
+                    fmt_num(*at),
+                    if *down { "down" } else { "up" },
+                    keys::target_name(&Target::Mouse(*btn))
                 )),
                 Action::Wheel { at, delta } => {
                     o.push_str(&format!("at {:>7} wheel {}\n", fmt_num(*at), delta))
@@ -183,6 +190,12 @@ pub fn parse(text: &str) -> Result<Macro, String> {
                     };
                     let dur = pf(t[4], ln)?;
                     seg.actions.push(Action::Hold { at, dur, target });
+                }
+                "down" | "up" => {
+                    let Some(Target::Mouse(btn)) = t.get(3).and_then(|name| keys::parse_target(name)) else {
+                        return Err(format!("line {}: expected {} <mouse button>", ln, t[2]));
+                    };
+                    seg.actions.push(Action::Button { at, btn, down: t[2] == "down" });
                 }
                 "wheel" => {
                     if t.len() < 4 {
