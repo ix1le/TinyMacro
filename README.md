@@ -55,9 +55,13 @@ end
 [segment "Segment 2"]  pause_before 1.5
 at 0.0 mouse_path abs     # screen coordinates
     0.0  960  540         # jump to this point
+end
+at 0.1 down mouse_left
+at 0.1 mouse_path abs
+    0.0  960  540
     0.4  1200 300         # glide here in 0.4 s
 end
-at 0.6 hold mouse_right 0.1
+at 0.5 up mouse_left
 ```
 
 **Time** is in seconds. `at` counts from the start of the segment. `pause_before` is the gap after the previous segment.
