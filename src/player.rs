@@ -89,7 +89,7 @@ impl Drop for PlaybackTimer {
     }
 }
 
-pub fn play(tl: &[Timed], stop: &AtomicBool, timer: &mut PlaybackTimer) -> bool {
+pub fn play(tl: &[Timed], duration: f64, stop: &AtomicBool, timer: &mut PlaybackTimer) -> bool {
     let mut inj = Injector::new();
     let start = Instant::now();
     for te in tl {
@@ -98,7 +98,8 @@ pub fn play(tl: &[Timed], stop: &AtomicBool, timer: &mut PlaybackTimer) -> bool 
         }
         inj.apply(&te.ev);
     }
-    true
+    drop(inj);
+    timer.wait_until(start, duration, stop)
 }
 
 #[cfg(test)]

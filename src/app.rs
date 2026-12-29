@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,15 +10,20 @@ use crate::engine::{Cmd, Msg, RecTarget, Shared};
 use crate::model::*;
 pub use crate::model::PathMode as Mouse;
 use crate::{engine, store};
+use crate::timeline::Playback;
 
 pub struct Doc {
     mac: Macro,
     path: Option<PathBuf>,
     dirty: bool,
     mtime: Option<SystemTime>,
+    source: Option<String>,
+    conflict: bool,
     last_poll: Instant,
     total_secs: f64,
     toast: String,
+    backup_failed: bool,
+    pending_recording: Option<Vec<Segment>>,
 }
 
 impl Doc {
@@ -29,9 +33,13 @@ impl Doc {
             path: None,
             dirty: false,
             mtime: None,
+            source: None,
+            conflict: false,
             last_poll: Instant::now(),
             total_secs: 0.0,
             toast: String::new(),
+            backup_failed: false,
+            pending_recording: None,
         }
     }
 
@@ -39,9 +47,10 @@ impl Doc {
         self.total_secs = self.mac.duration();
         *shared.mac.lock().unwrap() = self.mac.clone();
         if self.dirty && !self.mac.segments.is_empty() {
-            store::backup_last(&self.mac);
+            self.backup_failed = store::backup_last(&self.mac).is_err();
         } else {
             store::remove_backup();
+            self.backup_failed = false;
         }
     }
 
@@ -51,7 +60,11 @@ impl Doc {
             self.dirty = true;
             self.sync(shared);
         } else if let Some(p) = store::last_file() {
-            self.load_path(p, shared);
+            self.load_path(p.clone(), shared);
+            if self.path.is_none() {
+                self.path = Some(p);
+                self.conflict = true;
+            }
         }
     }
 
@@ -62,70 +75,99 @@ impl Doc {
         }
     }
 
+    fn has_unsaved_macro(&self) -> bool {
+        self.dirty && !self.mac.segments.is_empty()
+    }
+
     fn load_path(&mut self, p: PathBuf, shared: &Shared) {
         match store::load_macro(&p) {
-            Ok(m) => {
-                self.mac = m;
-                self.mtime = store::mtime(&p);
-                store::remember_file(&p);
-                self.path = Some(p);
-                self.dirty = false;
-                self.sync(shared);
-                self.toast.clear();
-            }
+            Ok((mac, text)) => self.install_macro(p, mac, text, shared),
             Err(e) => self.toast = format!("Could not open: {}", e),
         }
     }
 
-    fn save_to(&mut self, p: PathBuf) {
-        match store::save_macro(&p, &self.mac) {
-            Ok(()) => {
+    fn install_macro(&mut self, path: PathBuf, mac: Macro, text: String, shared: &Shared) {
+        self.mac = mac;
+        self.source = Some(text);
+        self.conflict = false;
+        self.mtime = store::mtime(&path);
+        store::remember_file(&path);
+        self.path = Some(path);
+        self.dirty = false;
+        self.sync(shared);
+        self.toast.clear();
+    }
+
+    fn save_to(&mut self, p: PathBuf) -> bool {
+        let original = self.path.as_ref().is_some_and(|path| {
+            path == &p || std::fs::canonicalize(path).is_ok_and(|a| std::fs::canonicalize(&p).is_ok_and(|b| a == b))
+        });
+        if original && self.conflict {
+            self.toast = "File changed on disk. Choose a different name.".into();
+            return false;
+        }
+        let expected = if original { self.source.as_deref() } else { None };
+        match store::save_macro(&p, &self.mac, expected) {
+            Ok(text) => {
+                self.source = Some(text);
+                self.conflict = false;
                 self.mtime = store::mtime(&p);
                 store::remember_file(&p);
                 self.path = Some(p);
                 self.dirty = false;
+                self.backup_failed = false;
                 store::remove_backup();
                 self.toast.clear();
+                true
             }
-            Err(e) => self.toast = format!("Save failed: {}", e),
+            Err(e) => {
+                if original && std::fs::read_to_string(&p).ok() != self.source {
+                    self.conflict = true;
+                }
+                self.toast = format!("Save failed: {}", e);
+                false
+            }
         }
     }
 
     fn poll_inbox(&mut self, shared: &Shared) {
-        let res = shared.status.lock().unwrap().inbox.take();
-        let r = match res {
-            Some(r) => r,
-            None => return,
+        let r = {
+            let mut status = shared.status.lock().unwrap();
+            let Some(r) = status.inbox.take() else { return };
+            if r.target == RecTarget::New && self.has_unsaved_macro() {
+                self.pending_recording = Some(r.segments);
+                status.review_recording = true;
+                return;
+            }
+            r
         };
         match r.target {
-            RecTarget::New => {
-                let mut m = Macro::new();
-                m.repeat = self.mac.repeat;
-                m.interval_min = self.mac.interval_min;
-                m.interval_from_start = self.mac.interval_from_start;
-                m.segments = r.segments;
-                self.mac = m;
-                self.path = None;
-                self.mtime = None;
-                self.dirty = true;
-                self.sync(shared);
-                self.toast.clear();
-            }
+            RecTarget::New => self.install_recording(r.segments, shared),
             RecTarget::Segment(i) => {
                 if i < self.mac.segments.len() {
-                    let old = self.mac.segments[i].clone();
-                    let mut segs = r.segments;
-                    if let Some(f) = segs.first_mut() {
-                        f.name = old.name.clone();
-                        f.pause_before = old.pause_before;
-                    }
-                    self.mac.segments.splice(i..=i, segs);
+                    self.mac.replace_segment(i, r.segments);
                     self.dirty = true;
                     self.sync(shared);
                     self.toast.clear();
                 }
             }
         }
+    }
+
+    fn install_recording(&mut self, segments: Vec<Segment>, shared: &Shared) {
+        let mut mac = Macro::new();
+        mac.repeat = self.mac.repeat;
+        mac.interval_min = self.mac.interval_min;
+        mac.interval_from_start = self.mac.interval_from_start;
+        mac.segments = segments;
+        self.mac = mac;
+        self.path = None;
+        self.source = None;
+        self.conflict = false;
+        self.mtime = None;
+        self.dirty = true;
+        self.sync(shared);
+        self.toast.clear();
     }
 
     fn check_external(&mut self, shared: &Shared) {
@@ -139,14 +181,20 @@ impl Doc {
         if let Some(p) = self.path.clone() {
             let m = store::mtime(&p);
             if m.is_some() && m != self.mtime {
-                self.mtime = m;
                 match store::load_macro(&p) {
-                    Ok(mac) => {
+                    Ok((mac, text)) => {
+                        self.mtime = m;
+                        self.source = Some(text);
+                        self.conflict = false;
                         self.mac = mac;
                         self.sync(shared);
                         self.toast.clear();
                     }
-                    Err(e) => self.toast = format!("File error: {}", e),
+                    Err(e) => {
+                        self.mtime = m;
+                        self.conflict = true;
+                        self.toast = format!("File error: {}", e);
+                    }
                 }
             }
         }
@@ -180,8 +228,12 @@ pub struct State {
     pub file_name: Option<String>,
     pub has_path: bool,
     pub dirty: bool,
+    pub confirm_open: bool,
+    pub review_recording: bool,
+    pub file_dialog: bool,
     pub total_secs: f64,
     pub toast: String,
+    pub backup_failed: bool,
     pub cfg: CfgView,
     pub repeat: u32,
     pub interval_min: f64,
@@ -197,6 +249,12 @@ pub enum SegKind {
 }
 
 pub enum Command {
+    KeepPreviousRecording,
+    UseNewRecording,
+    SaveAndUseNewRecording,
+    CancelReplacement,
+    DiscardAndContinue,
+    SaveAndContinue,
     OpenFile,
     SaveFile,
     EditFile,
@@ -204,6 +262,7 @@ pub enum Command {
     RecordClick,
     PlayClick,
     CaptureHotkey(Slot),
+    CancelCapture,
     SegmentAction { index: usize, kind: SegKind },
     Speed(f64),
     Repeat(u32),
@@ -213,11 +272,17 @@ pub enum Command {
     AlwaysOnTop(bool),
 }
 
+#[derive(Clone, Copy)]
+enum AfterSave {
+    Stay,
+    OpenMacro,
+    UseNewRecording,
+}
+
 pub struct Backend {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
     doc: Mutex<Doc>,
-    dialog: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -240,7 +305,6 @@ impl Backend {
             shared,
             tx,
             doc: Mutex::new(doc),
-            dialog: AtomicBool::new(false),
             wake,
         });
 
@@ -290,7 +354,7 @@ impl Backend {
     }
 
     pub fn view(&self) -> State {
-        let (phase, text, rec_elapsed, rec_cuts, next_run, capturing) = {
+        let (phase, text, rec_elapsed, rec_cuts, next_run, capturing, confirm_open, review_recording, file_dialog) = {
             let s = self.shared.status.lock().unwrap();
             (
                 s.phase,
@@ -299,6 +363,9 @@ impl Backend {
                 s.rec_cuts,
                 s.next_run.map(|n| n.saturating_duration_since(Instant::now()).as_secs()),
                 s.capturing,
+                s.pending_open.is_some(),
+                s.review_recording,
+                s.file_dialog,
             )
         };
         let cfg = self.shared.cfg.lock().unwrap().clone();
@@ -313,8 +380,12 @@ impl Backend {
             file_name: d.path.as_ref().map(|_| d.file_name()),
             has_path: d.path.is_some(),
             dirty: d.dirty,
+            confirm_open,
+            review_recording,
+            file_dialog,
             total_secs: d.total_secs,
             toast: d.toast.clone(),
+            backup_failed: d.backup_failed,
             cfg: CfgView {
                 rec: vk_name(cfg.hk_rec),
                 play: vk_name(cfg.hk_play),
@@ -331,19 +402,109 @@ impl Backend {
     }
 
     fn dialog(self: &Arc<Self>, f: impl FnOnce(&Backend) + Send + 'static) {
-        if self.dialog.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let mut status = self.shared.status.lock().unwrap();
+            if status.file_dialog || status.phase != Phase::Idle {
+                return;
+            }
+            status.file_dialog = true;
         }
         let this = self.clone();
         std::thread::spawn(move || {
             f(&this);
-            this.dialog.store(false, Ordering::SeqCst);
+            this.shared.status.lock().unwrap().file_dialog = false;
             (this.wake)();
         });
     }
 
+    fn continue_replacement(&self) {
+        let pending_open = self.shared.status.lock().unwrap().pending_open.clone();
+        if let Some(path) = pending_open {
+            self.doc.lock().unwrap().load_path(path, &self.shared);
+            self.shared.status.lock().unwrap().pending_open = None;
+        }
+    }
+
+    fn finish_recording_review(&self, use_new: bool) {
+        let mut doc = self.doc.lock().unwrap();
+        let pending = doc.pending_recording.take();
+        let mut text = "Previous macro kept.";
+        if use_new {
+            if let Some(segments) = pending {
+                doc.install_recording(segments, &self.shared);
+                text = "Recording ready. Press Save.";
+            }
+        }
+        let mut status = self.shared.status.lock().unwrap();
+        status.review_recording = false;
+        status.text = text.into();
+    }
+
+    fn save_at(&self, path: PathBuf, after_save: AfterSave) {
+        if !self.doc.lock().unwrap().save_to(path) {
+            return;
+        }
+        match after_save {
+            AfterSave::Stay => {}
+            AfterSave::OpenMacro => self.continue_replacement(),
+            AfterSave::UseNewRecording => self.finish_recording_review(true),
+        }
+    }
+
+    fn save(self: &Arc<Self>, after_save: AfterSave) {
+        let existing = {
+            let doc = self.doc.lock().unwrap();
+            doc.path.clone().filter(|_| !doc.conflict)
+        };
+        if !matches!(after_save, AfterSave::UseNewRecording) {
+            if let Some(path) = existing {
+                self.save_at(path, after_save);
+                return;
+            }
+        }
+        self.dialog(move |b| {
+            let file = rfd::FileDialog::new()
+                .add_filter("Macro", &["macro"])
+                .set_directory(store::macros_dir())
+                .set_file_name("route.macro")
+                .save_file();
+            if let Some(mut path) = file {
+                if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("macro")) {
+                    path.set_extension("macro");
+                    if path.exists() {
+                        b.doc.lock().unwrap().toast = "File exists. Choose another name.".into();
+                        return;
+                    }
+                }
+                b.save_at(path, after_save);
+            }
+        });
+    }
+
     pub fn handle(self: &Arc<Self>, command: Command) {
+        {
+            let status = self.shared.status.lock().unwrap();
+            let resolving_open = matches!(command, Command::CancelReplacement | Command::DiscardAndContinue | Command::SaveAndContinue);
+            let resolving_recording = matches!(
+                command,
+                Command::KeepPreviousRecording | Command::UseNewRecording | Command::SaveAndUseNewRecording
+            );
+            if status.file_dialog || status.inbox.is_some()
+                || status.pending_open.is_some() != resolving_open
+                || status.review_recording != resolving_recording
+            {
+                return;
+            }
+        }
         match command {
+            Command::KeepPreviousRecording => self.finish_recording_review(false),
+            Command::UseNewRecording => self.finish_recording_review(true),
+            Command::SaveAndUseNewRecording => self.save(AfterSave::UseNewRecording),
+            Command::CancelReplacement => {
+                self.shared.status.lock().unwrap().pending_open = None;
+            }
+            Command::DiscardAndContinue => self.continue_replacement(),
+            Command::SaveAndContinue => self.save(AfterSave::OpenMacro),
             Command::RecordClick => match self.phase() {
                 Phase::Idle => self.send(Cmd::Arm { target: RecTarget::New }),
                 Phase::Armed | Phase::Recording => self.send(Cmd::FinishRec),
@@ -351,7 +512,7 @@ impl Backend {
             },
             Command::PlayClick => match self.phase() {
                 Phase::Playing => self.send(Cmd::Stop),
-                Phase::Idle => self.play(0, usize::MAX),
+                Phase::Idle => self.play(Playback::All),
                 _ => {}
             },
             Command::SegmentAction { index, kind } => {
@@ -360,42 +521,34 @@ impl Backend {
                 }
                 match kind {
                     SegKind::Rerecord => self.send(Cmd::Arm { target: RecTarget::Segment(index) }),
-                    SegKind::Only => self.play(index, index + 1),
-                    SegKind::From => self.play(index, usize::MAX),
+                    SegKind::Only => self.play(Playback::Only(index)),
+                    SegKind::From => self.play(Playback::From(index)),
                 }
             }
             Command::CaptureHotkey(slot) => self.send(Cmd::Capture(slot)),
+            Command::CancelCapture => self.send(Cmd::CancelCapture),
             Command::OpenFile => self.dialog(|b| {
+                b.send(Cmd::CancelCapture);
                 let file = rfd::FileDialog::new()
                     .add_filter("Macro", &["macro"])
                     .set_directory(store::macros_dir())
                     .pick_file();
                 if let Some(p) = file {
-                    b.doc.lock().unwrap().load_path(p, &b.shared);
+                    let mut doc = b.doc.lock().unwrap();
+                    match store::load_macro(&p) {
+                        Ok(_) if doc.has_unsaved_macro() => {
+                            doc.toast.clear();
+                            b.shared.status.lock().unwrap().pending_open = Some(p);
+                        }
+                        Ok((mac, text)) => doc.install_macro(p, mac, text, &b.shared),
+                        Err(e) => doc.toast = format!("Could not open: {}", e),
+                    }
                 }
             }),
-            Command::SaveFile => {
-                let existing = self.doc.lock().unwrap().path.clone();
-                match existing {
-                    Some(p) => self.doc.lock().unwrap().save_to(p),
-                    None => self.dialog(|b| {
-                        let file = rfd::FileDialog::new()
-                            .add_filter("Macro", &["macro"])
-                            .set_directory(store::macros_dir())
-                            .set_file_name("route.macro")
-                            .save_file();
-                        if let Some(mut p) = file {
-                            if p.extension().and_then(|e| e.to_str()) != Some("macro") {
-                                p.set_extension("macro");
-                            }
-                            b.doc.lock().unwrap().save_to(p);
-                        }
-                    }),
-                }
-            }
+            Command::SaveFile => self.save(AfterSave::Stay),
             Command::EditFile => {
                 let mut d = self.doc.lock().unwrap();
-                if d.dirty {
+                if d.dirty && !d.conflict {
                     if let Some(p) = d.path.clone() {
                         d.save_to(p);
                     }
@@ -420,9 +573,9 @@ impl Backend {
         }
     }
 
-    fn play(&self, from: usize, to: usize) {
+    fn play(&self, playback: Playback) {
         self.doc.lock().unwrap().sync(&self.shared);
-        self.send(Cmd::Play { from, to, countdown: 3 });
+        self.send(Cmd::Play { playback, countdown: 3 });
     }
 
     fn config(&self, f: impl FnOnce(&mut Config)) {
@@ -440,5 +593,63 @@ impl Backend {
             d.dirty = true;
             d.sync(&self.shared);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_recording_waits_before_replacing_a_draft() {
+        let shared = Arc::new(Shared {
+            status: Mutex::new(engine::Status::new()),
+            mac: Mutex::new(Macro::new()),
+            cfg: Mutex::new(Config::new()),
+        });
+        let mut doc = Doc::new();
+        doc.mac.segments.push(Segment::new("Previous"));
+        doc.dirty = true;
+        shared.status.lock().unwrap().inbox = Some(engine::RecResult {
+            target: RecTarget::New,
+            segments: vec![Segment::new("New")],
+        });
+        doc.poll_inbox(&shared);
+        assert_eq!(doc.mac.segments[0].name, "Previous");
+        assert_eq!(doc.pending_recording.as_ref().unwrap()[0].name, "New");
+        assert!(shared.status.lock().unwrap().review_recording);
+
+        let backend = Arc::new(Backend {
+            shared,
+            tx: std::sync::mpsc::channel().0,
+            doc: Mutex::new(doc),
+            wake: Arc::new(|| {}),
+        });
+        let missing_folder = std::env::temp_dir().join(format!("tinymacro-missing-{}", std::process::id()));
+        backend.save_at(missing_folder.join("previous.macro"), AfterSave::UseNewRecording);
+        {
+            let doc = backend.doc.lock().unwrap();
+            assert!(doc.toast.starts_with("Save failed:"));
+            assert_eq!(doc.mac.segments[0].name, "Previous");
+            assert_eq!(doc.pending_recording.as_ref().unwrap()[0].name, "New");
+        }
+        assert!(backend.shared.status.lock().unwrap().review_recording);
+        backend.handle(Command::KeepPreviousRecording);
+        let doc = backend.doc.lock().unwrap();
+        assert_eq!(doc.mac.segments[0].name, "Previous");
+        assert!(doc.pending_recording.is_none());
+        assert!(doc.dirty);
+        assert!(!backend.shared.status.lock().unwrap().review_recording);
+    }
+
+    #[test]
+    fn only_a_nonempty_dirty_macro_needs_replacement_confirmation() {
+        let mut doc = Doc::new();
+        doc.dirty = true;
+        assert!(!doc.has_unsaved_macro());
+        doc.mac.segments.push(Segment::new("Route"));
+        assert!(doc.has_unsaved_macro());
+        doc.dirty = false;
+        assert!(!doc.has_unsaved_macro());
     }
 }

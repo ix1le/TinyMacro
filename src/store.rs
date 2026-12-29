@@ -53,23 +53,39 @@ pub fn save_config(c: &Config) {
     write_settings(c, read_settings().1.as_deref());
 }
 
-pub fn load_macro(path: &Path) -> Result<Macro, String> {
+pub fn load_macro(path: &Path) -> Result<(Macro, String), String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    format::parse(&text)
+    Ok((format::parse(&text)?, text))
 }
 
-pub fn save_macro(path: &Path, m: &Macro) -> Result<(), String> {
-    let tmp = path.with_extension("macro.tmp");
-    fs::write(&tmp, format::write(m)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+pub fn save_macro(path: &Path, m: &Macro, expected: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    let text = format::write(m);
+    let tmp = path.with_extension(format!("macro.{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        drop(file);
+        if let Some(original) = expected {
+            if fs::read_to_string(path).as_deref().ok() != Some(original) {
+                return Err("File changed on disk. Save a copy or reopen it.".into());
+            }
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(text)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn backup_path() -> PathBuf {
     data_dir().join("draft.macro")
 }
 
-pub fn backup_last(m: &Macro) {
-    let _ = save_macro(&backup_path(), m);
+pub fn backup_last(m: &Macro) -> Result<(), String> {
+    save_macro(&backup_path(), m, None).map(|_| ())
 }
 
 pub fn remove_backup() {
@@ -77,7 +93,7 @@ pub fn remove_backup() {
 }
 
 pub fn load_backup() -> Option<Macro> {
-    load_macro(&backup_path()).ok().filter(|m| !m.segments.is_empty())
+    load_macro(&backup_path()).ok().map(|(m, _)| m).filter(|m| !m.segments.is_empty())
 }
 
 pub fn remember_file(path: &Path) {
@@ -90,4 +106,22 @@ pub fn last_file() -> Option<PathBuf> {
 
 pub fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_rejects_external_changes_even_when_they_do_not_parse() {
+        let path = std::env::temp_dir().join(format!("tinymacro-test-{}.macro", std::process::id()));
+        let original = save_macro(&path, &Macro::new(), None).unwrap();
+        for edit in ["repeat 5", "[segment"] {
+            fs::write(&path, edit).unwrap();
+            assert!(save_macro(&path, &Macro::new(), Some(&original)).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), edit);
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(save_macro(&path, &Macro::new(), Some(&original)).is_err());
+    }
 }

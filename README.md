@@ -32,7 +32,9 @@ Hotkeys can be changed in Settings, including combos like `Ctrl+F8`.
 
 The Record and Play buttons count down before starting, so you have time to switch to the game. Hotkeys start immediately.
 
-Save the macro to keep it. Unsaved changes are restored on the next launch.
+**Only** plays one segment once. **From** starts at the selected segment and counts that pass toward the repeat limit. Later passes play the full macro.
+
+TinyMacro restores the current draft on launch. If a new recording would replace unsaved changes, choose which recording to keep after it finishes. Before opening another macro, TinyMacro asks what to do with unsaved changes. If the file changed on disk, save a copy or reopen it.
 
 ## Macro format
 
@@ -64,7 +66,7 @@ end
 at 0.5 up mouse_left
 ```
 
-**Time** is in seconds. `at` counts from the start of the segment. `pause_before` is the gap after the previous segment.
+**Time** is in seconds. `at` counts from the start of the segment. Full runs include `pause_before` on the first segment and `pause_after` on the last, even with `interval 0`. **From** skips the initial wait. **Only** skips both surrounding pauses.
 
 **Actions**
 
@@ -90,6 +92,7 @@ at 0.5 up mouse_left
 
 ## Good to know
 
+- Windows pointer speed and acceleration can affect relative movement in apps that use the desktop cursor. Choose **Screen coordinates** for precise desktop clicks.
 - Screen coordinates mode does not rescale: a macro recorded at one resolution will miss on another
 - If the game runs as administrator, run TinyMacro as administrator too
 - Some anti-cheats block or ban simulated input. Check the game's rules first

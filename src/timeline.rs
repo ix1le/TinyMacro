@@ -22,6 +22,8 @@ const TICK: f64 = 0.008;
 
 fn prio(e: &Ev) -> u8 {
     match e {
+        Ev::Up(Target::Mouse(_)) => 3,
+        Ev::Down(Target::Mouse(_)) => 4,
         Ev::Up(_) => 0,
         Ev::Down(_) => 1,
         _ => 2,
@@ -36,20 +38,35 @@ fn steps(dur: f64) -> i64 {
     }
 }
 
-pub fn flatten(m: &Macro, from: usize, to: usize) -> (Vec<Timed>, f64) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Playback {
+    All,
+    Only(usize),
+    From(usize),
+}
+
+pub fn flatten(m: &Macro, playback: Playback) -> (Vec<Timed>, f64) {
+    let (from, to) = match playback {
+        Playback::All => (0, m.segments.len()),
+        Playback::Only(i) => (i, i.saturating_add(1)),
+        Playback::From(i) => (i, m.segments.len()),
+    };
     let to = to.min(m.segments.len());
     let from = from.min(to);
     let mut out: Vec<Timed> = Vec::new();
     let mut prev_end = 0.0f64;
-    let mut first = true;
+    let mut skip_pause = playback != Playback::All;
 
     for s in &m.segments[from..to] {
-        let start = if first { 0.0 } else { prev_end + s.pause_before.max(0.0) };
-        first = false;
+        let start = if skip_pause { 0.0 } else { prev_end + s.pause_before.max(0.0) };
+        skip_pause = false;
         for a in &s.actions {
             push_action(&mut out, a, start);
         }
         prev_end = start + s.duration();
+        if !matches!(playback, Playback::Only(_)) {
+            prev_end += s.pause_after.max(0.0);
+        }
     }
     for event in &mut out {
         event.t = (event.t * 1e9).round() / 1e9;
@@ -137,7 +154,7 @@ mod tests {
             points: vec![PathPoint { dur: 0.5, x: 37, y: -13 }, PathPoint { dur: 0.0, x: 5, y: 5 }],
         });
         m.segments.push(s);
-        let (tl, _) = flatten(&m, 0, 1);
+        let (tl, _) = flatten(&m, Playback::All);
         let (mut sx, mut sy) = (0, 0);
         for e in &tl {
             if let Ev::MoveRel(dx, dy) = e.ev {
@@ -155,9 +172,17 @@ mod tests {
         let mut s = Segment::new("t");
         s.actions.push(Action::Hold { at: 3600.0, dur: 0.0, target: w });
         m.segments.push(s);
-        let (tl, _) = flatten(&m, 0, 1);
+        let (tl, _) = flatten(&m, Playback::All);
         assert_eq!(tl[0].ev, Ev::Down(w));
         assert_eq!(tl[1].ev, Ev::Up(w));
+    }
+
+    #[test]
+    fn mouse_hold_follows_a_simultaneous_jump() {
+        let mac = crate::format::parse("[segment]\nat 0 hold mouse_left 1\nat 0 mouse_path abs\n 0 42 21\nend").unwrap();
+        let (events, _) = flatten(&mac, Playback::All);
+        assert_eq!(events[0].ev, Ev::MoveAbs(42, 21));
+        assert_eq!(events[1].ev, Ev::Down(Target::Mouse(MouseBtn::Left)));
     }
 
     #[test]
@@ -168,7 +193,7 @@ mod tests {
         s.actions.push(Action::Hold { at: 0.0, dur: 1.0, target: w });
         s.actions.push(Action::Hold { at: 1.0, dur: 1.0, target: w });
         m.segments.push(s);
-        let (tl, total) = flatten(&m, 0, 1);
+        let (tl, total) = flatten(&m, Playback::All);
         assert!((total - 2.0).abs() < 1e-9);
         assert_eq!(tl[1].ev, Ev::Up(w));
         assert_eq!(tl[2].ev, Ev::Down(w));

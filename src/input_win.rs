@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::io;
+use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -24,6 +25,9 @@ use crate::timeline::Ev;
 const RID_INPUT: u32 = 0x1000_0003;
 const OWN_INPUT: u32 = 0x544D_4143;
 const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+const RIDEV_REMOVE: u32 = 0x0000_0001;
+const MOUSE_USAGE: u16 = 2;
+const KEYBOARD_USAGE: u16 = 6;
 
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
@@ -50,7 +54,7 @@ pub enum RawEv {
     Key { t: Instant, scan: u16, ext: bool, vk: u16, down: bool },
     Move { t: Instant, dx: i32, dy: i32, x: i32, y: i32 },
     Btn { t: Instant, btn: MouseBtn, down: bool, x: i32, y: i32 },
-    Wheel { t: Instant, delta: i32 },
+    Wheel { t: Instant, delta: i32, x: i32, y: i32 }
 }
 
 type Sink = Box<dyn Fn(RawEv) + Send>;
@@ -65,14 +69,41 @@ fn emit(ev: RawEv) {
     }
 }
 
-pub fn spawn_listener<F: Fn(RawEv) + Send + 'static>(sink: F) {
-    *SINK.lock().unwrap() = Some(Box::new(sink));
-    std::thread::spawn(|| unsafe {
-        run_loop();
-    });
+pub struct RawInputListener(HWND);
+
+impl RawInputListener {
+    pub fn subscribe_mouse(&self) -> io::Result<()> {
+        register_device(MOUSE_USAGE, RIDEV_INPUTSINK, self.0)
+    }
+
+    pub fn unsubscribe_mouse(&self) -> io::Result<()> {
+        register_device(MOUSE_USAGE, RIDEV_REMOVE, 0)
+    }
 }
 
-unsafe fn run_loop() {
+fn register_device(usage: u16, flags: u32, hwnd: HWND) -> io::Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: usage,
+        dwFlags: flags,
+        hwndTarget: hwnd,
+    };
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn spawn_listener<F: Fn(RawEv) + Send + 'static>(sink: F) -> io::Result<RawInputListener> {
+    *SINK.lock().unwrap() = Some(Box::new(sink));
+    let (ready, listener) = mpsc::sync_channel(1);
+    std::thread::spawn(|| unsafe {
+        run_loop(ready);
+    });
+    listener.recv().map_err(|_| io::Error::other("Raw Input thread stopped"))?
+}
+
+unsafe fn run_loop(ready: mpsc::SyncSender<io::Result<RawInputListener>>) {
     let hinst = GetModuleHandleW(null());
     let class: Vec<u16> = "TinyMacroRawInput\0".encode_utf16().collect();
 
@@ -97,16 +128,15 @@ unsafe fn run_loop() {
         null(),
     );
     if hwnd == 0 {
-        eprintln!("TinyMacro: could not create the Raw Input window");
+        let _ = ready.send(Err(io::Error::last_os_error()));
         return;
     }
 
-    let devices = [
-        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
-        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
-    ];
-    if RegisterRawInputDevices(devices.as_ptr(), 2, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
-        eprintln!("TinyMacro: RegisterRawInputDevices failed");
+    if let Err(e) = register_device(KEYBOARD_USAGE, RIDEV_INPUTSINK, hwnd) {
+        let _ = ready.send(Err(e));
+        return;
+    }
+    if ready.send(Ok(RawInputListener(hwnd))).is_err() {
         return;
     }
 
@@ -189,7 +219,7 @@ unsafe fn handle_raw(h: HRAWINPUT) {
             }
         }
         if bflags & 0x0400 != 0 {
-            emit(RawEv::Wheel { t: now, delta: bdata });
+            emit(RawEv::Wheel { t: now, delta: bdata, x: cx, y: cy });
         }
     } else if kind == 1 {
         if buf.len() < off + 16 || i32_at(&buf, off + 12) as u32 == OWN_INPUT {
@@ -321,5 +351,36 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Input::GetRegisteredRawInputDevices;
+
+    fn registered_usages() -> Vec<u16> {
+        let size = size_of::<RAWINPUTDEVICE>() as u32;
+        let mut count = 0;
+        assert_eq!(unsafe { GetRegisteredRawInputDevices(null_mut(), &mut count, size) }, 0);
+        let mut devices = vec![unsafe { std::mem::zeroed::<RAWINPUTDEVICE>() }; count as usize];
+        let read = unsafe { GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, size) };
+        assert_ne!(read, u32::MAX);
+        devices.truncate(read as usize);
+        devices.into_iter().filter(|d| d.usUsagePage == 1).map(|d| d.usUsage).collect()
+    }
+
+    #[test]
+    fn mouse_registration_can_be_toggled_without_losing_keyboard() {
+        let listener = spawn_listener(|_| {}).unwrap();
+        assert_eq!(registered_usages(), [KEYBOARD_USAGE]);
+        for _ in 0..2 {
+            listener.subscribe_mouse().unwrap();
+            let mut active = registered_usages();
+            active.sort_unstable();
+            assert_eq!(active, [MOUSE_USAGE, KEYBOARD_USAGE]);
+            listener.unsubscribe_mouse().unwrap();
+            assert_eq!(registered_usages(), [KEYBOARD_USAGE]);
+        }
     }
 }

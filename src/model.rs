@@ -62,16 +62,24 @@ impl Action {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub row: usize,
+    pub inline: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
+    pub notes: Vec<Note>,
     pub name: String,
     pub pause_before: f64,
+    pub pause_after: f64,
     pub actions: Vec<Action>,
 }
 
 impl Segment {
-    #[cfg(test)]
     pub fn new(name: impl Into<String>) -> Self {
-        Segment { name: name.into(), pause_before: 0.0, actions: Vec::new() }
+        Segment { name: name.into(), pause_before: 0.0, pause_after: 0.0, actions: Vec::new(), notes: Vec::new() }
     }
 
     pub fn duration(&self) -> f64 {
@@ -86,6 +94,7 @@ impl Segment {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Macro {
+    pub notes: Vec<Note>,
     pub repeat: u32,
     pub interval_min: f64,
     pub interval_from_start: bool,
@@ -94,15 +103,59 @@ pub struct Macro {
 
 impl Macro {
     pub fn new() -> Self {
-        Macro { repeat: 1, interval_min: 30.0, interval_from_start: false, segments: Vec::new() }
+        Macro { repeat: 1, interval_min: 30.0, interval_from_start: false, segments: Vec::new(), notes: Vec::new() }
     }
 
     pub fn duration(&self) -> f64 {
-        let Some((first, rest)) = self.segments.split_first() else {
-            return 0.0;
-        };
-        rest.iter().fold(first.duration(), |elapsed, segment| {
-            elapsed + segment.pause_before.max(0.0) + segment.duration()
+        self.segments.iter().fold(0.0, |elapsed, segment| {
+            elapsed + segment.pause_before.max(0.0) + segment.duration() + segment.pause_after.max(0.0)
         })
+    }
+
+    pub fn replace_segment(&mut self, index: usize, mut parts: Vec<Segment>) {
+        let Some(old) = self.segments.get(index) else { return };
+        let Some(first) = parts.first_mut() else { return };
+        first.name.clone_from(&old.name);
+        first.notes.clone_from(&old.notes);
+        for note in &mut first.notes {
+            if note.row > 0 {
+                note.row = 1;
+                note.inline = false;
+            }
+        }
+        first.pause_before = old.pause_before;
+        if let Some(last) = parts.last_mut() {
+            last.pause_after = old.pause_after;
+        }
+        let mut suffix = 2;
+        for part in parts.iter_mut().skip(1) {
+            loop {
+                let candidate = format!("{}.{suffix}", old.name);
+                suffix += 1;
+                if !self.segments.iter().any(|s| s.name == candidate) {
+                    part.name = candidate;
+                    break;
+                }
+            }
+        }
+        self.segments.splice(index..=index, parts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redo_keeps_pauses_and_skips_taken_names() {
+        let mut mac = Macro::new();
+        mac.segments = vec![Segment::new("Route"), Segment::new("Route.2")];
+        mac.segments[0].pause_before = 1.0;
+        mac.segments[0].pause_after = 2.0;
+        mac.replace_segment(0, vec![Segment::new("Segment 1"), Segment::new("Segment 2")]);
+        let names: Vec<_> = mac.segments.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Route", "Route.3", "Route.2"]);
+        assert_eq!(mac.segments[0].pause_before, 1.0);
+        assert_eq!(mac.segments[1].pause_after, 2.0);
     }
 }

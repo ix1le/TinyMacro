@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Context, Div, Entity, FocusHandle, FontWeight,
-    MouseButton, ScrollHandle, SharedString, Stateful, Window, WindowControlArea, div,
+    KeyDownEvent, MouseButton, ScrollHandle, SharedString, Stateful, Window, WindowControlArea, div,
     img, prelude::*, px, rgb, size, svg,
 };
 
@@ -41,6 +41,8 @@ pub struct TinyMacro {
     repeat: Entity<NumInput>,
     interval: Entity<NumInput>,
     focus: FocusHandle,
+    cancel_replace: FocusHandle,
+    showing_replacement: bool,
     scroll: ScrollHandle,
     new_version: Option<String>,
     checked: bool,
@@ -112,6 +114,11 @@ impl TinyMacro {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                cx.notify();
+            }
+        }).detach();
 
         Self {
             backend,
@@ -121,6 +128,8 @@ impl TinyMacro {
             repeat,
             interval,
             focus,
+            cancel_replace: cx.focus_handle(),
+            showing_replacement: false,
             scroll: ScrollHandle::new(),
             new_version: None,
             checked: false,
@@ -134,6 +143,9 @@ impl TinyMacro {
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Settings && page != Page::Settings {
+            self.backend.handle(Command::CancelCapture);
+        }
         window.focus(&self.focus, cx);
         self.page = page;
         if page == Page::Settings {
@@ -176,7 +188,8 @@ impl TinyMacro {
 
     fn titlebar(&self, cx: &mut Context<Self>) -> Div {
         let s = &self.state;
-        let idle = s.phase == Phase::Idle;
+        let available = !s.confirm_open && !s.review_recording && !s.file_dialog;
+        let idle = available && s.phase == Phase::Idle;
         let logo = img("logo.png").size(px(16.)).flex_none();
         let drag = div()
             .flex_1()
@@ -199,7 +212,7 @@ impl TinyMacro {
             .child(icon_button("open", "Open macro", 14., idle, false, cx, |t, _, cx| t.send(Command::OpenFile, cx)))
             .child(icon_button("save", "Save", 14., idle && !s.segments.is_empty(), false, cx, |t, _, cx| t.send(Command::SaveFile, cx)))
             .child(icon_button("edit", "Edit in Notepad (saved changes reload automatically)", 14., idle && s.has_path, false, cx, |t, _, cx| t.send(Command::EditFile, cx)))
-            .child(icon_button("settings", "Settings", 14., true, self.page == Page::Settings, cx, |t, window, cx| {
+            .child(icon_button("settings", "Settings", 14., available, self.page == Page::Settings, cx, |t, window, cx| {
                 let next = if t.page == Page::Settings { Page::Main } else { Page::Settings };
                 t.go(next, window, cx);
             }))
@@ -243,26 +256,12 @@ impl TinyMacro {
         }
 
         let full = s.text.clone();
-        let mut headline = div()
-            .id("headline")
-            .min_w_0()
-            .max_w_full()
-            .flex_shrink(1.)
-            .truncate()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(head);
+        let mut headline = status_headline(head);
         if !full.is_empty() {
             headline = headline.tooltip(tip(full));
         }
 
-        let status = div()
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .h(px(20.))
-            .min_w_0()
-            .mt(px(11.))
-            .mx(px(2.))
+        let status = status_row()
             .child(headline)
             .when(!detail.is_empty(), |d| {
                 d.child(div().flex_none().text_color(rgb(DIM2)).child("·"))
@@ -362,11 +361,79 @@ impl TinyMacro {
             .flex()
             .flex_col()
             .child(status)
+            .when(s.backup_failed, |d| d.child(draft_backup_warning()))
             .when(!s.toast.is_empty(), |d| {
                 d.child(div().mt(px(6.)).mx(px(2.)).text_size(px(12.)).text_color(rgb(0xFF8A70)).child(s.toast.clone()))
             })
             .child(div().flex().gap(px(8.)).mt(px(9.)).child(record).child(play))
             .child(foot)
+    }
+
+    fn replacement_page(&self, cx: &mut Context<Self>) -> Div {
+        let message = "Save changes before opening another macro?";
+        let enabled = !self.state.file_dialog;
+        let cancel = main_button("cancel-replacement", BG, BTN_HI, BTN_BORDER, BTN_BORDER, TEXT, enabled)
+            .flex_none()
+            .justify_center()
+            .track_focus(&self.cancel_replace)
+            .focus_visible(|d| d.border_color(rgb(DIM)))
+            .child("Cancel")
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::CancelReplacement, cx))));
+        let discard = main_button("discard-replacement", BG, BTN_HI, BTN_BORDER, BTN_BORDER, TEXT, enabled)
+            .flex_none()
+            .justify_center()
+            .child("Discard")
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::DiscardAndContinue, cx))));
+        let save = main_button("save-replacement", ACCENT, ACCENT_HI, ACCENT, ACCENT_HI, ON_ACCENT, enabled)
+            .justify_center()
+            .whitespace_nowrap()
+            .child("Save & continue")
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::SaveAndContinue, cx))));
+        div()
+            .flex()
+            .flex_col()
+            .child(status_row().child(status_headline("Unsaved macro")))
+            .child(div().mx(px(2.)).mt(px(2.)).text_size(px(12.5)).text_color(rgb(DIM)).child(message))
+            .when(self.state.backup_failed, |d| d.child(draft_backup_warning()))
+            .when(!self.state.toast.is_empty(), |d| {
+                d.child(div().mx(px(2.)).mt(px(6.)).text_size(px(12.)).text_color(rgb(0xFF8A70)).child(self.state.toast.clone()))
+            })
+            .child(div().flex().gap(px(8.)).mt(px(9.)).child(cancel).child(discard).child(save))
+    }
+
+    fn recording_review_page(&self, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.state.file_dialog;
+        let previous = main_button("keep-previous", BG, BTN_HI, BTN_BORDER, BTN_BORDER, TEXT, enabled)
+            .flex_none()
+            .px(px(8.))
+            .justify_center()
+            .track_focus(&self.cancel_replace)
+            .focus_visible(|d| d.border_color(rgb(DIM)))
+            .child("Keep old")
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::KeepPreviousRecording, cx))));
+        let save = main_button("save-and-use-new", ACCENT, ACCENT_HI, ACCENT, ACCENT_HI, ON_ACCENT, enabled)
+            .px(px(8.))
+            .justify_center()
+            .whitespace_nowrap()
+            .child("Save & use new")
+            .tooltip(tip("Save the previous macro, then use the new recording"))
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::SaveAndUseNewRecording, cx))));
+        let new = main_button("use-new", BG, BTN_HI, BTN_BORDER, BTN_BORDER, TEXT, enabled)
+            .flex_none()
+            .px(px(8.))
+            .justify_center()
+            .child("Use new")
+            .when(enabled, |d| d.on_click(cx.listener(|t, _, _, cx| t.send(Command::UseNewRecording, cx))));
+        div()
+            .flex()
+            .flex_col()
+            .child(status_row().child(status_headline("Unsaved macro")))
+            .child(div().mx(px(2.)).mt(px(2.)).text_size(px(12.5)).text_color(rgb(DIM))
+                .child("Replace the previous unsaved macro?"))
+            .when(!self.state.toast.is_empty(), |d| {
+                d.child(div().mx(px(2.)).mt(px(6.)).text_size(px(12.)).text_color(rgb(0xFF8A70)).child(self.state.toast.clone()))
+            })
+            .child(div().flex().gap(px(8.)).mt(px(9.)).child(previous).child(new).child(save))
     }
 
     fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -467,7 +534,7 @@ impl TinyMacro {
                     .child(segmented("abs", "Screen coordinates", Mouse::Abs, cx)),
             )
             .child(hint(match mouse {
-                Mouse::Rel => "Relative movement, e.g. camera control.",
+                Mouse::Rel => "For cameras. Windows may scale cursor movement.",
                 Mouse::Abs => "Exact screen positions, e.g. UI clicks.",
             }));
 
@@ -599,8 +666,8 @@ impl TinyMacro {
                     .child(div().id(("name", i)).flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).tooltip(tip(g.name.clone())).child(name))
                     .child(div().flex_none().mr(px(4.)).font_family(mono_font.clone()).text_size(px(11.)).text_color(rgb(DIM)).child(format!("{:.1} s", g.dur)))
                     .child(action("redo", "Redo", "Record this segment again", SegKind::Rerecord, cx))
-                    .child(action("only", "Only", "Play only this segment", SegKind::Only, cx))
-                    .child(action("from", "From", "Play from this segment to the end", SegKind::From, cx))
+                    .child(action("only", "Only", "Play this segment once", SegKind::Only, cx))
+                    .child(action("from", "From", "Start here, then repeat the full route", SegKind::From, cx))
             })
             .collect();
 
@@ -642,10 +709,28 @@ impl Render for TinyMacro {
         if self.page == Page::Segments && self.state.segments.len() < 2 {
             self.page = Page::Main;
         }
-        let content = match self.page {
-            Page::Main => self.main_page(cx),
-            Page::Settings => self.settings_page(window, cx),
-            Page::Segments => self.segments_page(cx),
+        let confirming = self.state.confirm_open || self.state.review_recording;
+        if confirming != self.showing_replacement {
+            let confirm_open = self.state.confirm_open;
+            let focus = if confirm_open { self.cancel_replace.clone() } else { self.focus.clone() };
+            window.defer(cx, move |window, cx| {
+                if confirm_open {
+                    window.activate_window();
+                }
+                window.focus(&focus, cx);
+            });
+            self.showing_replacement = confirming;
+        }
+        let content = if self.state.review_recording {
+            self.recording_review_page(cx)
+        } else if self.state.confirm_open {
+            self.replacement_page(cx)
+        } else {
+            match self.page {
+                Page::Main => self.main_page(cx),
+                Page::Settings => self.settings_page(window, cx),
+                Page::Segments => self.segments_page(cx),
+            }
         };
 
         let win = div()
@@ -672,12 +757,28 @@ impl Render for TinyMacro {
             .line_height(gpui::relative(1.25))
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
+            .when(confirming, |d| d.on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape"
+                    || (e.keystroke.key == "enter" && t.cancel_replace.is_focused(window))
+                {
+                    let command = if t.state.review_recording {
+                        Command::KeepPreviousRecording
+                    } else {
+                        Command::CancelReplacement
+                    };
+                    t.send(command, cx);
+                }
+            })))
             .on_children_prepainted(|bounds, window, cx| {
                 let Some(win) = bounds.first() else { return };
                 let height = px(f32::from(win.size.height).ceil().clamp(100., 800.));
                 let current = window.viewport_size();
-                if (f32::from(current.height) - f32::from(height)).abs() >= 1. {
-                    window.defer(cx, move |window, _| window.resize(size(current.width, height)));
+                if window.is_window_active() && (f32::from(current.height) - f32::from(height)).abs() >= 1. {
+                    window.defer(cx, move |window, _| {
+                        if window.is_window_active() {
+                            window.resize(size(current.width, height));
+                        }
+                    });
                 }
             })
             .child(win)
@@ -742,6 +843,20 @@ fn icon_button(
                 .on_click(cx.listener(move |t, _, window, cx| action(t, window, cx)))
         })
         .child(glyph)
+}
+
+fn draft_backup_warning() -> Div {
+    div().mt(px(6.)).mx(px(2.)).text_size(px(12.)).text_color(rgb(0xFF8A70))
+        .child("Draft backup failed. Use Save to keep this macro.")
+}
+
+fn status_row() -> Div {
+    div().flex().items_center().gap(px(7.)).h(px(20.)).min_w_0().mt(px(11.)).mx(px(2.))
+}
+
+fn status_headline(text: impl Into<SharedString>) -> Stateful<Div> {
+    div().id("headline").min_w_0().max_w_full().flex_shrink(1.).truncate()
+        .font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 
 fn main_button(id: &'static str, bg: u32, bg_hover: u32, border: u32, border_hover: u32, fg: u32, enabled: bool) -> Stateful<Div> {

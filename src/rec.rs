@@ -145,11 +145,15 @@ pub fn build_segments(
             }
         }
 
-        let mut seg = Segment { name: format!("Segment {}", gi + 1), pause_before: 0.0, actions };
+        let mut seg = Segment::new(format!("Segment {}", gi + 1));
+        seg.actions = actions;
         seg.sort();
         seg.pause_before = r3(if gi == 0 { t0 } else { (t0 - prev_end_global).max(0.0) });
         prev_end_global = t0 + seg.duration();
         segs.push(seg);
+    }
+    if let Some(last) = segs.last_mut() {
+        last.pause_after = r3((end_t - prev_end_global).max(0.0));
     }
     segs
 }
@@ -356,7 +360,7 @@ mod tests {
             let mut mac = Macro::new();
             mac.segments = build_segments(&events, &[], 2.0, mode);
             let loaded = format::parse(&format::write(&mac)).unwrap();
-            let (events, _) = timeline::flatten(&loaded, 0, 1);
+            let (events, _) = timeline::flatten(&loaded, timeline::Playback::Only(0));
             let expected = [
                 (10, None), (0, Some(true)), (20, None), (0, Some(false)), (-5, None),
             ].map(|(x, down)| match down {

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use crate::input_win::{self, RawEv};
 use crate::model::*;
 use crate::player;
 use crate::rec::{build_segments, drop_held_modifiers, RecEv, RecKind};
-use crate::timeline::flatten;
+use crate::timeline::{flatten, Playback, Timed};
 
 const ARM_SECONDS: u64 = 3;
 const VK_ESC: u16 = 0x1B;
@@ -34,6 +35,9 @@ pub struct RecResult {
 }
 
 pub struct Status {
+    pub file_dialog: bool,
+    pub pending_open: Option<PathBuf>,
+    pub review_recording: bool,
     pub phase: Phase,
     pub text: String,
     pub rec_started: Option<Instant>,
@@ -47,6 +51,9 @@ pub struct Status {
 impl Status {
     pub fn new() -> Self {
         Status {
+            file_dialog: false,
+            pending_open: None,
+            review_recording: false,
             phase: Phase::Idle,
             text: "Ready".to_string(),
             rec_started: None,
@@ -68,9 +75,10 @@ pub struct Shared {
 pub enum Cmd {
     Arm { target: RecTarget },
     FinishRec,
-    Play { from: usize, to: usize, countdown: u32 },
+    Play { playback: Playback, countdown: u32 },
     Stop,
     Capture(HkSlot),
+    CancelCapture,
 }
 
 pub enum Msg {
@@ -85,16 +93,33 @@ pub fn start(shared: Arc<Shared>, wake: Wake) -> Sender<Msg> {
     let (tx, rx) = channel::<Msg>();
 
     let sink_tx = tx.clone();
-    input_win::spawn_listener(move |ev| {
+    let input = input_win::spawn_listener(move |ev| {
         let _ = sink_tx.send(Msg::Raw(ev));
-    });
+    }).map(Some);
+    if let Err(e) = &input {
+        update(&shared, &wake, |s| s.text = format!("Could not start Raw Input: {e}"));
+    }
 
     let core_tx = tx.clone();
     std::thread::spawn(move || {
-        let mut core = Core {
+        let mut core = Core::new(shared, wake, core_tx, input);
+        run(&mut core, rx);
+    });
+    tx
+}
+
+impl Core {
+    fn new(
+        shared: Arc<Shared>,
+        wake: Wake,
+        tx: Sender<Msg>,
+        input: std::io::Result<Option<input_win::RawInputListener>>,
+    ) -> Self {
+        Self {
             shared,
             wake,
-            tx: core_tx,
+            tx,
+            input,
             phase: Phase::Idle,
             cfg_target: RecTarget::New,
             arm_deadline: None,
@@ -104,10 +129,8 @@ pub fn start(shared: Arc<Shared>, wake: Wake) -> Sender<Msg> {
             swallowed: HashSet::new(),
             rec: None,
             stop: None,
-        };
-        run(&mut core, rx);
-    });
-    tx
+        }
+    }
 }
 
 fn run(core: &mut Core, rx: Receiver<Msg>) {
@@ -135,6 +158,7 @@ struct Core {
     shared: Arc<Shared>,
     wake: Wake,
     tx: Sender<Msg>,
+    input: std::io::Result<Option<input_win::RawInputListener>>,
     phase: Phase,
     cfg_target: RecTarget,
     arm_deadline: Option<Instant>,
@@ -187,6 +211,7 @@ impl Core {
         match c {
             Cmd::Arm { target } => {
                 if self.phase == Phase::Idle || self.phase == Phase::Armed {
+                    self.cancel_capture();
                     self.cfg_target = target;
                     self.arm_deadline = Some(Instant::now() + Duration::from_secs(ARM_SECONDS));
                     self.arm_shown = 0;
@@ -202,13 +227,9 @@ impl Core {
                 Phase::Armed => self.stop_all(),
                 _ => {}
             },
-            Cmd::Play { from, to, countdown } => {
-                if self.phase == Phase::Idle || self.phase == Phase::Armed {
-                    self.arm_deadline = None;
-                    self.start_play(from, to, countdown);
-                }
-            }
+            Cmd::Play { playback, countdown } => self.start_play(playback, countdown),
             Cmd::Stop => self.stop_all(),
+            Cmd::CancelCapture => self.cancel_capture(),
             Cmd::Capture(slot) => {
                 if self.phase == Phase::Idle {
                     self.capture = Some(slot);
@@ -218,6 +239,15 @@ impl Core {
                     });
                 }
             }
+        }
+    }
+
+    fn cancel_capture(&mut self) {
+        if self.capture.take().is_some() {
+            self.set_status(|s| {
+                s.capturing = None;
+                s.text = "Ready".into();
+            });
         }
     }
 
@@ -262,14 +292,17 @@ impl Core {
                         self.mods &= !mb;
                     }
                 }
-                if let Some(slot) = self.capture {
-                    if mb == 0 && down {
-                        let code = vk | self.mods;
-                        self.finish_capture(slot, code);
-                    }
+                if !down && self.swallowed.remove(&vk) {
                     return;
                 }
-                if !down && self.swallowed.remove(&vk) {
+                if let Some(slot) = self.capture {
+                    if mb == 0 && down {
+                        if vk == 0x09 && self.mods & crate::config::MOD_ALT != 0 {
+                            self.cancel_capture();
+                        } else {
+                            self.finish_capture(slot, vk | self.mods);
+                        }
+                    }
                     return;
                 }
                 if down && self.swallowed.contains(&vk) {
@@ -300,16 +333,17 @@ impl Core {
                 }
             }
             RawEv::Btn { t, btn, down, x, y } => {
-                let mode = self.rec.as_ref().map(|r| r.mode);
-                if let Some(mode) = mode {
-                    if mode == PathMode::Abs {
-                        self.push_rec(t, RecKind::Move(x, y));
-                    }
-                    self.push_rec(t, RecKind::Btn { btn, down });
-                }
+                self.push_mouse_action(t, x, y, RecKind::Btn { btn, down });
             }
-            RawEv::Wheel { t, delta } => self.push_rec(t, RecKind::Wheel(delta)),
+            RawEv::Wheel { t, delta, x, y } => self.push_mouse_action(t, x, y, RecKind::Wheel(delta)),
         }
+    }
+
+    fn push_mouse_action(&mut self, t: Instant, x: i32, y: i32, kind: RecKind) {
+        if self.rec.as_ref().is_some_and(|r| r.mode == PathMode::Abs) {
+            self.push_rec(t, RecKind::Move(x, y));
+        }
+        self.push_rec(t, kind);
     }
 
     fn push_rec(&mut self, t: Instant, kind: RecKind) {
@@ -320,6 +354,12 @@ impl Core {
     }
 
     fn hotkey(&mut self, slot: HkSlot, t: Instant) {
+        {
+            let status = self.shared.status.lock().unwrap();
+            if status.file_dialog || status.pending_open.is_some() || status.review_recording || status.inbox.is_some() {
+                return;
+            }
+        }
         match slot {
             HkSlot::Rec => match self.phase {
                 Phase::Recording => self.finish_recording(t),
@@ -341,18 +381,30 @@ impl Core {
             }
             HkSlot::Play => match self.phase {
                 Phase::Playing => self.stop_all(),
-                Phase::Idle | Phase::Armed => {
-                    self.arm_deadline = None;
-                    self.start_play(0, usize::MAX, 0);
-                }
-                Phase::Recording => {}
+                Phase::Idle => self.start_play(Playback::All, 0),
+                Phase::Armed | Phase::Recording => {}
             },
         }
     }
 
     fn begin_recording(&mut self, t: Instant) {
-        let mode = self.cfg().mouse_mode;
+        self.cancel_capture();
         self.arm_deadline = None;
+        let subscription = match &self.input {
+            Ok(Some(input)) => input.subscribe_mouse().map_err(|e| e.to_string()),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = subscription {
+            self.phase = Phase::Idle;
+            self.cfg_target = RecTarget::New;
+            self.set_status(|s| {
+                s.phase = Phase::Idle;
+                s.text = format!("Could not start mouse capture: {e}");
+            });
+            return;
+        }
+        let mode = self.cfg().mouse_mode;
         self.rec = Some(Recording {
             start: t,
             events: Vec::new(),
@@ -371,6 +423,7 @@ impl Core {
 
     fn finish_recording(&mut self, t: Instant) {
         if let Some(r) = self.rec.take() {
+            let mouse_error = self.unsubscribe_mouse();
             let end_t = t.saturating_duration_since(r.start).as_secs_f64();
             let segs = build_segments(&r.events, &r.markers, end_t, r.mode);
             let target = r.target;
@@ -386,11 +439,23 @@ impl Core {
                     s.text = "Recording ready. Press Save.".to_string();
                     s.inbox = Some(RecResult { target, segments: segs });
                 }
+                if let Some(error) = mouse_error {
+                    s.text = format!("{} — {error}", s.text);
+                }
             });
         }
     }
 
-    fn start_play(&mut self, from: usize, to: usize, countdown: u32) {
+    fn unsubscribe_mouse(&self) -> Option<String> {
+        let input = self.input.as_ref().ok()?.as_ref()?;
+        input.unsubscribe_mouse().err().map(|e| format!("Could not stop mouse capture: {e}"))
+    }
+
+    fn start_play(&mut self, playback: Playback, countdown: u32) {
+        if self.phase != Phase::Idle {
+            return;
+        }
+        self.cancel_capture();
         let mac = self.shared.mac.lock().unwrap().clone();
         if mac.segments.is_empty() {
             self.set_status(|s| s.text = "Nothing to play: the macro is empty".to_string());
@@ -409,7 +474,7 @@ impl Core {
         let wake = self.wake.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            play_loop(&mac, from, to, countdown, speed, &stop, &shared, &wake);
+            play_loop(&mac, playback, countdown, speed, &stop, &shared, &wake);
             let _ = tx.send(Msg::PlayDone);
         });
     }
@@ -423,13 +488,14 @@ impl Core {
                 self.set_status(|s| s.text = "Stopping…".to_string());
             }
             Phase::Recording => {
+                let mouse_error = self.unsubscribe_mouse();
                 self.rec = None;
                 self.phase = Phase::Idle;
                 self.cfg_target = RecTarget::New;
                 self.set_status(|s| {
                     s.phase = Phase::Idle;
                     s.rec_started = None;
-                    s.text = "Recording cancelled".to_string();
+                    s.text = mouse_error.unwrap_or_else(|| "Recording cancelled".to_string());
                 });
             }
             Phase::Armed => {
@@ -457,11 +523,25 @@ impl Core {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn prepare_pass(mac: &Macro, playback: Playback, speed: f64) -> (Vec<Timed>, f64) {
+    let (mut events, duration) = flatten(mac, playback);
+    for event in &mut events {
+        event.t /= speed;
+    }
+    (events, duration / speed)
+}
+
+fn next_pass(playback: Playback, cycle: u32, repeat: u32) -> Option<Playback> {
+    if matches!(playback, Playback::Only(_)) || (repeat != 0 && cycle >= repeat) {
+        None
+    } else {
+        Some(Playback::All)
+    }
+}
+
 fn play_loop(
     mac: &Macro,
-    from: usize,
-    to: usize,
+    mut playback: Playback,
     countdown: u32,
     speed: f64,
     stop: &AtomicBool,
@@ -476,16 +556,12 @@ fn play_loop(
         }
     }
 
-    let (mut tl, _total) = flatten(mac, from, to);
+    let (mut tl, mut duration) = prepare_pass(mac, playback, speed);
     if tl.is_empty() {
         update(shared, wake, |s| s.text = "The macro has no actions".to_string());
         return;
     }
-    if (speed - 1.0).abs() > 1e-9 {
-        for e in tl.iter_mut() {
-            e.t /= speed;
-        }
-    }
+
 
     let mut cycle: u32 = 1;
     loop {
@@ -494,12 +570,14 @@ fn play_loop(
             s.next_run = None;
         });
         let t0 = Instant::now();
-        if !player::play(&tl, stop, &mut timer) {
+        if !player::play(&tl, duration, stop, &mut timer) {
             return;
         }
         let run_secs = t0.elapsed().as_secs_f64();
-        if mac.repeat != 0 && cycle >= mac.repeat {
-            return;
+        let Some(next) = next_pass(playback, cycle, mac.repeat) else { return };
+        if playback != next {
+            playback = next;
+            (tl, duration) = prepare_pass(mac, playback, speed);
         }
 
         let interval = mac.interval_min * 60.0;
@@ -521,5 +599,136 @@ fn play_loop(
             }
         }
         cycle += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn core() -> Core {
+        let shared = Arc::new(Shared {
+            status: Mutex::new(Status::new()),
+            mac: Mutex::new(Macro::new()),
+            cfg: Mutex::new(Config::new()),
+        });
+        Core::new(shared, Arc::new(|| {}), channel().0, Ok(None))
+    }
+
+    #[test]
+    fn wheel_uses_the_cursor_position_only_in_screen_mode() {
+        use crate::timeline::Ev;
+        for mode in [PathMode::Abs, PathMode::Rel] {
+            let mut core = core();
+            core.shared.cfg.lock().unwrap().mouse_mode = mode;
+            let t = Instant::now();
+            core.begin_recording(t);
+            core.on_raw(RawEv::Wheel { t, delta: 120, x: 42, y: 21 });
+            core.finish_recording(t);
+            let mut mac = Macro::new();
+            mac.segments = core.shared.status.lock().unwrap().inbox.take().unwrap().segments;
+            let events: Vec<_> = flatten(&mac, Playback::All).0.into_iter().map(|e| e.ev).collect();
+            match mode {
+                PathMode::Abs => assert_eq!(events, [Ev::MoveAbs(42, 21), Ev::Wheel(120)]),
+                PathMode::Rel => assert_eq!(events, [Ev::Wheel(120)]),
+            }
+        }
+    }
+
+    #[test]
+    fn only_runs_once_and_from_counts_as_the_first_pass() {
+        assert_eq!(next_pass(Playback::Only(1), 1, 0), None);
+        assert_eq!(next_pass(Playback::Only(1), 1, 3), None);
+        assert_eq!(next_pass(Playback::From(1), 1, 0), Some(Playback::All));
+        assert_eq!(next_pass(Playback::From(1), 1, 2), Some(Playback::All));
+        assert_eq!(next_pass(Playback::All, 2, 2), None);
+    }
+
+    #[test]
+    fn recording_roundtrip_preserves_both_edge_pauses() {
+        let events = [
+            RecEv { t: 1.0, kind: RecKind::Wheel(120) },
+            RecEv { t: 4.0, kind: RecKind::Wheel(-120) },
+        ];
+        let mut mac = Macro::new();
+        mac.segments = build_segments(&events, &[2.0], 6.0, PathMode::Rel);
+        let mac = crate::format::parse(&crate::format::write(&mac)).unwrap();
+        assert_eq!(mac.duration(), 6.0);
+        let (tl, duration) = prepare_pass(&mac, Playback::All, 2.0);
+        assert_eq!((tl[0].t, tl[1].t, duration), (0.5, 2.0, 3.0));
+        assert_eq!(flatten(&mac, Playback::Only(1)).1, 0.0);
+        assert_eq!(flatten(&mac, Playback::From(1)).1, 2.0);
+    }
+
+    #[test]
+    fn new_recording_only_replaces_the_macro_after_capturing_actions() {
+        let mut core = core();
+        let now = Instant::now();
+        core.shared.mac.lock().unwrap().segments.push(Segment::new("Previous"));
+        core.on_cmd(Cmd::Arm { target: RecTarget::New });
+        assert_eq!(core.phase, Phase::Armed);
+        core.on_cmd(Cmd::FinishRec);
+        assert_eq!(core.phase, Phase::Idle);
+        assert!(core.shared.status.lock().unwrap().inbox.is_none());
+        core.hotkey(HkSlot::Rec, now);
+        assert_eq!(core.phase, Phase::Recording);
+        core.hotkey(HkSlot::Rec, now);
+        assert!(core.shared.status.lock().unwrap().inbox.is_none());
+        assert_eq!(core.shared.mac.lock().unwrap().segments[0].name, "Previous");
+        core.hotkey(HkSlot::Rec, now);
+        core.on_raw(RawEv::Wheel { t: now, delta: 120, x: 42, y: 21 });
+        core.hotkey(HkSlot::Rec, now);
+        let status = core.shared.status.lock().unwrap();
+        let result = status.inbox.as_ref().unwrap();
+        assert_eq!(result.target, RecTarget::New);
+        assert!(!result.segments[0].actions.is_empty());
+    }
+
+    #[test]
+    fn recording_hotkey_does_not_bypass_file_confirmation() {
+        let mut core = core();
+        core.shared.status.lock().unwrap().pending_open = Some(PathBuf::from("other.macro"));
+        core.hotkey(HkSlot::Rec, Instant::now());
+        assert_eq!(core.phase, Phase::Idle);
+        assert!(core.shared.status.lock().unwrap().pending_open.is_some());
+    }
+
+    #[test]
+    fn playback_leaves_recording_countdowns_and_targets_untouched() {
+        let mut core = core();
+        for target in [RecTarget::New, RecTarget::Segment(1)] {
+            if target == RecTarget::Segment(1) {
+                core.shared.mac.lock().unwrap().segments.push(Segment::new("Previous"));
+            }
+            core.on_cmd(Cmd::Arm { target });
+            let deadline = core.arm_deadline.unwrap();
+            core.hotkey(HkSlot::Play, Instant::now());
+            core.on_cmd(Cmd::Play { playback: Playback::All, countdown: 0 });
+            assert_eq!(core.phase, Phase::Armed);
+            assert_eq!(core.shared.status.lock().unwrap().phase, Phase::Armed);
+            assert_eq!(core.arm_deadline, Some(deadline));
+            core.hotkey(HkSlot::Rec, Instant::now());
+            assert_eq!(core.rec.as_ref().unwrap().target, target);
+            core.stop_all();
+        }
+    }
+
+    #[test]
+    fn capture_ends_on_exit_record_play_or_alt_tab() {
+        let mut core = core();
+        for cmd in [Cmd::CancelCapture, Cmd::Play { playback: Playback::All, countdown: 0 },
+                    Cmd::Arm { target: RecTarget::New }] {
+            core.on_cmd(Cmd::Capture(HkSlot::Cut));
+            core.on_cmd(cmd);
+            assert!(core.capture.is_none());
+            assert!(core.shared.status.lock().unwrap().capturing.is_none());
+            core.stop_all();
+        }
+        core.on_cmd(Cmd::Capture(HkSlot::Cut));
+        core.mods = crate::config::MOD_ALT;
+        core.on_raw(RawEv::Key { t: Instant::now(), scan: 15, ext: false, vk: 9, down: true });
+        assert!(core.capture.is_none());
+        assert_eq!(core.cfg().hk_cut, Config::new().hk_cut);
     }
 }
